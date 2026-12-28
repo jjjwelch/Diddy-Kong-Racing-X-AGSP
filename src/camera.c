@@ -44,7 +44,15 @@ s8 gAntiPiracyViewport = FALSE;
 
 #define SCISSOR_INTERLACE G_SC_NON_INTERLACE
 
+#ifdef TARGET_PC
+// viewport_reset() and viewport_rsp_set() also ask for camera 4's (the menus' and the HUD's), past the end of the
+// N64's four: there the bit they read happens to be clear. Here it was whatever the linker put next (the race HUD
+// drawn in the last player's part of a split screen only).
+ScreenViewport gScreenViewports[5] = {
+    { DEFAULT_VIEWPORT },
+#else
 ScreenViewport gScreenViewports[4] = {
+#endif
     { DEFAULT_VIEWPORT },
     { DEFAULT_VIEWPORT },
     { DEFAULT_VIEWPORT },

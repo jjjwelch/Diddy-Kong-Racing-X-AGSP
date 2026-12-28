@@ -19,7 +19,7 @@ objs = [cc(os.path.join(HERE, "testsdl.c"), ["-I", os.environ.get("KHR", "/tmp/s
 if ref:
     subprocess.check_call(["arm-linux-gnueabihf-objcopy", "--redefine-sym", "gfx_draw_tris=R_gfx_draw_tris", "--redefine-sym", "gfx_frame_begin=R_gfx_frame_begin", cc("Platform/xbox/dkr_dl.c", game), os.path.join(W, "dl.o")])
     objs += [os.path.join(W, "dl.o"), cc("tools/xbox/hosttest/gfx_soft.c", plat), cc(os.path.join(HERE, "refglue.c"), plat)]
-for s in X.GAME_SOURCES + X.LIBULTRA_SOURCES + B.HOST + B.ARM:
+for s in X.GAME_SOURCES + X.LIBULTRA_SOURCES + B.HOST + B.ARM + os.environ.get("DKR_MORE", "").split():
     b = s.replace("/", "__") + ".o"; o = os.path.join(D, "obj_" + v, b); red = []
     if ref and s.endswith("gfx_arm.c"): continue
     if s.startswith("Platform/arm/"): red = list(sdl)
