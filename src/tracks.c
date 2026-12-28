@@ -1695,7 +1695,12 @@ void trackbg_render_flashy(void) {
  */
 void trackbg_render_gradient(void) {
     s16 z;
+#ifdef TARGET_PC
+    s16 halfWidth = 200 * 2; // a widescreen part of a split screen is wider than the N64's
+#else
+    enum { halfWidth = 200 };
     UNUSED s16 pad;
+#endif
     s16 y0;
     s16 y1;
     u8 headerRed0;
@@ -1733,7 +1738,7 @@ void trackbg_render_gradient(void) {
         y0 >>= 1;
         y1 >>= 1;
     }
-    verts->x = -200;
+    verts->x = -halfWidth;
     verts->y = y0;
     verts->z = z;
     verts->r = headerRed0;
@@ -1742,7 +1747,7 @@ void trackbg_render_gradient(void) {
     verts->a = 255;
     verts++;
 
-    verts->x = 200;
+    verts->x = halfWidth;
     verts->y = y0;
     verts->z = z;
     verts->r = headerRed0;
@@ -1751,7 +1756,7 @@ void trackbg_render_gradient(void) {
     verts->a = 255;
     verts++;
 
-    verts->x = -200;
+    verts->x = -halfWidth;
     verts->y = y1;
     verts->z = z;
     verts->r = headerRed1;
@@ -1760,7 +1765,7 @@ void trackbg_render_gradient(void) {
     verts->a = 255;
     verts++;
 
-    verts->x = 200;
+    verts->x = halfWidth;
     verts->y = y1;
     verts->z = z;
     verts->r = headerRed1;
