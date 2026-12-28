@@ -164,6 +164,10 @@ void *pc_asset_at(u32 romOffset, s32 numBytes) {
     return sAssetsBin + offset;
 }
 
+#ifdef TARGET_ARM
+void arm_loading(void);
+#endif
+
 void pc_dmacopy(u32 romOffset, u32 ramAddress, s32 numBytes) {
     assets_init();
 
@@ -184,6 +188,9 @@ void pc_dmacopy(u32 romOffset, u32 ramAddress, s32 numBytes) {
                 numBytes = sAssetsBinSize - offset;
             }
             memcpy((void *) (uintptr_t) ramAddress, sAssetsBin + offset, numBytes);
+#ifdef TARGET_ARM
+            arm_loading(); // (a level's worth of these takes longer than the sound made ahead)
+#endif
             return;
         }
     }

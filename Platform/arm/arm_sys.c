@@ -694,6 +694,20 @@ uint8_t *host_load_file(const char *name, uint32_t *size)
     return d;
 }
 
+/* ---- while the game loads (a piece of a file copied or unpacked): the N64's sound thread went on through that, so the sound is kept made here too */
+void arm_loading(void)
+{
+    static int busy;
+    static uint32_t last;
+    uint32_t t = (uint32_t)arm_now_ms();
+
+    if (busy || t == last) return;
+    busy = 1;
+    last = t;
+    dkr_audio_fill(arm_audio_ahead() * 2);
+    busy = 0;
+}
+
 /* ---- once a picture, after it is handed over */
 void arm_frame_done(void)
 {
@@ -705,10 +719,15 @@ void arm_frame_done(void)
     uint64_t t0 = arm_now_ms();
 
     if (!started) { started = 1; report = last = t0; }
-    if (t0 - last > longest) longest = t0 - last;
-    last = t0;
-    dkr_audio_go();
-    dkr_audio_fill(arm_audio_ahead());          /* the game's sound, a little ahead of what plays */
+    {
+        const uint64_t took = t0 - last;
+
+        if (took > longest) longest = took;
+        last = t0;
+        dkr_audio_go();
+        /* the game's sound, a little ahead of what plays, and further where a picture takes long: the next piece is a picture away */
+        dkr_audio_fill(arm_audio_ahead() + (int)(took > 100 ? 100 : took) * DKR_AUDIO_RATE / 1000);
+    }
     game += arm_now_ms() - t0;
     arm_save_frame();
     home_poll();

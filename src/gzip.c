@@ -54,6 +54,9 @@ u16 gzip_mask_bits[17] = {
 
 /************ .bss ************/
 
+#ifdef TARGET_ARM
+void arm_loading(void); // arm_sys.c
+#endif
 u32 gzip_bit_buffer;
 u32 gzip_num_bits;
 s32 gHuftTablePos; // gzip_hufts
@@ -101,7 +104,13 @@ u8 *gzip_inflate(u8 *compressedInput, u8 *decompressedOutput) {
     gzip_inflate_output = decompressedOutput;
     gzip_num_bits = 0;
     gzip_bit_buffer = 0;
+#ifdef TARGET_ARM
+    while (gzip_inflate_block() != 0) {
+        arm_loading(); // the sound goes on while a level is unpacked
+    }
+#else
     while (gzip_inflate_block() != 0) {} // Keep calling gzip_inflate_block() until it returns 0.
+#endif
     return decompressedOutput;
 }
 
