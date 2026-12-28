@@ -120,8 +120,10 @@ static void pc_audio_submit(Acmd *cmdList, s32 cmdLen, s16 *out, s32 frameSample
     if (out == NULL || frameSamples <= 0) {
         return;
     }
+#ifndef TARGET_ARM // (the console has made the sound already: include/PR/abi.h)
     bzero(out, frameSamples * 4); // stereo s16; the list may not cover every sample
     pc_audio_hle_run(cmdList, cmdLen, out, frameSamples);
+#endif
 }
 #endif
 
@@ -414,6 +416,9 @@ static u32 __amHandleFrameMsg(AudioInfo *info, AudioInfo *lastInfo) {
         info->frameSamples = minFrameSize;
     }
 
+#ifdef TARGET_ARM
+    bzero(audioPtr, info->frameSamples * 4); // (alAudioFrame makes it, or none of it)
+#endif
     cmdp = alAudioFrame(__am.ACMDList[curAcmdList], &gAudioCmdLen, audioPtr, info->frameSamples);
 
 #ifdef TARGET_PC
@@ -497,6 +502,17 @@ static s32 __amDMA(s32 addr, s32 len, UNUSED void *state) {
     AMDMABuffer *dmaPtr, *lastDmaPtr;
     UNUSED s32 pad;
 
+#ifdef TARGET_ARM
+    // The "ROM" is in memory: the samples are used where they are.
+    {
+        extern void *pc_asset_at(u32 romOffset, s32 numBytes);
+        void *at = pc_asset_at(addr, len);
+
+        if (at != NULL) {
+            return (s32) at;
+        }
+    }
+#endif
     lastDmaPtr = NULL;
     delta = addr & 1;
     dmaPtr = dmaState.firstUsed;

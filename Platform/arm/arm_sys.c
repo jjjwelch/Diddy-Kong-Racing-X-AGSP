@@ -687,7 +687,7 @@ uint8_t *host_load_file(const char *name, uint32_t *size)
     fseek(f, 0, SEEK_END);
     n = ftell(f);
     fseek(f, 0, SEEK_SET);
-    d = n > 0 ? malloc((size_t)n) : NULL;
+    d = n > 0 ? malloc((size_t)n + 32) : NULL;        /* (the sound reads a little past what it uses) */
     if (d && fread(d, 1, (size_t)n, f) != (size_t)n) { free(d); d = NULL; }
     fclose(f);
     if (d) *size = (uint32_t)n;

@@ -1,226 +1,76 @@
-
+/* audio_arm.c -- the console's side of the N64's audio library: what its signal processor did with each command, done here at once, eight samples at a time.
+ *
+ * The library (libultra/src/audio) walks its voices, asks each for up to 160 samples and says what to do with them: load, decode, resample, envelope, mix,
+ * the reverb's delays. audio_arm.h turns each of those into a call. The buffers are the processor's, so are the results, bit for bit
+ * (tools/arm/test/audiotest.c compares them with the Linux port's interpreter, linux/audio_hle.c, which has the story of each). */
+#include <arm_neon.h>
+#include <stdint.h>
 #include <string.h>
+#include "audio_arm.h"
 
-typedef signed char s8;
-typedef signed short s16;
-typedef signed int s32;
-typedef unsigned char u8;
-typedef unsigned short u16;
-typedef unsigned int u32;
-typedef signed long long s64;
+#define F_INIT 1
+#define F_LOOP 2
+#define F_LEFT 2
+#define F_VOL 4
+#define F_AUX 8
 
-// ---------------------------------------------------------------------------
-// ABI1 opcodes (include/PR/abi.h)
-// ---------------------------------------------------------------------------
-#define A_SPNOOP 0
-#define A_ADPCM 1
-#define A_CLEARBUFF 2
-#define A_ENVMIXER 3
-#define A_LOADBUFF 4
-#define A_RESAMPLE 5
-#define A_SAVEBUFF 6
-#define A_SEGMENT 7
-#define A_SETBUFF 8
-#define A_SETVOL 9
-#define A_DMEMMOVE 10
-#define A_LOADADPCM 11
-#define A_MIXER 12
-#define A_INTERLEAVE 13
-#define A_POLEF 14
-#define A_SETLOOP 15
+#define SIZE 4096
+static uint8_t sB[SIZE + 64] __attribute__((aligned(16)));      /* the working buffers */
+#define S16(at) ((int16_t *)&sB[(at) & (SIZE - 1)])
 
-// Flags
-#define A_INIT 0x01
-#define A_CONTINUE 0x00
-#define A_LOOP 0x02
-#define A_LEFT 0x02
-#define A_RIGHT 0x00
-#define A_VOL 0x04
-#define A_RATE 0x00
-#define A_AUX 0x08
+static unsigned sIn, sOut, sCount, sDryR, sWetL, sWetR;
+static int16_t sVol[2], sTarget[2], sDry, sWet;
+static int32_t sRate[2];
+static int16_t sBook[512];
+static const void *sLoop;
 
-#define DMEM_SIZE 4096
+static inline int16_t clamp16(int32_t v) { return (int16_t)(v > 32767 ? 32767 : v < -32768 ? -32768 : v); }
 
-// ---------------------------------------------------------------------------
-// RSP state
-// ---------------------------------------------------------------------------
-static u8 sDmem[DMEM_SIZE + 16]; // (the slack: an s16 read at the last byte, see dmem16)
-
-static u16 sIn, sOut, sCount;            // SETBUFF, no flags
-static u16 sDryRight, sWetLeft, sWetRight; // SETBUFF | A_AUX
-static s16 sVol[2];                      // [0]=left, [1]=right
-static s16 sTarget[2];
-static s32 sRate[2];
-static s16 sDry, sWet;
-static s16 sTable[512]; // ADPCM codebook, also POLEF coefficients
-static u32 sLoopAddr;
-
-// Identity "physical" addresses: osVirtualToPhysical is identity on the host, so a
-// DMA address in the command list is just a host pointer.
-static void *rdram(u32 addr) {
-    return (void *) (unsigned long) addr;
+void au_buffer(unsigned f, unsigned in, unsigned out, unsigned count)
+{
+    if (f & F_AUX) { sDryR = in; sWetL = out; sWetR = count; }
+    else { sIn = in; sOut = out; sCount = count; }
 }
 
-static s16 clamp16(s32 v) {
-    if (v > 32767) {
-        return 32767;
-    }
-    if (v < -32768) {
-        return -32768;
-    }
-    return (s16) v;
+void au_volume(unsigned f, int v, unsigned t, unsigned r)
+{
+    const int side = f & F_LEFT ? 0 : 1;
+
+    if (f & F_AUX) { sDry = (int16_t)v; sWet = (int16_t)r; }
+    else if (f & F_VOL) sVol[side] = (int16_t)v;
+    else { sTarget[side] = (int16_t)v; sRate[side] = (int32_t)(t << 16 | r); }
 }
 
-// DMEM is byte-addressed, and an s16 buffer in it need not start on an even
-// byte: a RAW16 wave whose samples lie at an odd address in the asset image
-// (one of the music instruments) comes out of __amDMA at that odd address, and
-// alRaw16Pull carries the odd alignment through into the resampler's input.
-// Rounding the address down to even, as this did, read every sample as half of
-// one and half of the next -- a loud hiss wherever that instrument played (music
-// test 11). x86 reads s16s at odd addresses as they are.
-static s16 *dmem16(u32 addr) {
-    return (s16 *) &sDmem[addr & (DMEM_SIZE - 1)];
+void au_clear(unsigned at, unsigned n) { if (at < SIZE) memset(&sB[at], 0, at + n > SIZE ? SIZE - at : n); }
+void au_move(unsigned from, unsigned to, unsigned n) { if (from + n <= SIZE && to + n <= SIZE) memmove(&sB[to], &sB[from], n); }
+void au_load(const void *p) { if (sIn < SIZE) memcpy(&sB[sIn], p, sIn + sCount > SIZE ? SIZE - sIn : sCount); }
+void au_save(void *p) { if (sOut < SIZE) memcpy(p, &sB[sOut], sOut + sCount > SIZE ? SIZE - sOut : sCount); }
+void au_book(unsigned n, const void *p) { memcpy(sBook, p, n > sizeof(sBook) ? sizeof(sBook) : n & ~1u); }
+void au_loop(const void *p) { sLoop = p; }
+
+/* out += in * gain */
+void au_mix(int gain, unsigned in, unsigned out)
+{
+    const int16_t *s = S16(in);
+    int16_t *d = S16(out);
+    int n = (int)(sCount >> 1);
+
+    for (; n >= 8; n -= 8, s += 8, d += 8) vst1q_s16(d, vqaddq_s16(vld1q_s16(d), vqdmulhq_n_s16(vld1q_s16(s), (int16_t)gain)));
+    for (; n > 0; n--, s++, d++) *d = clamp16(*d + (*s * gain >> 15));
 }
 
-// ---------------------------------------------------------------------------
-// Opcodes
-// ---------------------------------------------------------------------------
+void au_interleave(unsigned left, unsigned right)
+{
+    const int16_t *l = S16(left), *r = S16(right);
+    int16_t *d = S16(sOut);
+    int n = (int)(sCount >> 1);
 
-static void op_setbuff(u32 w0, u32 w1) {
-    u8 flags = (w0 >> 16) & 0xFF;
-
-    if (flags & A_AUX) {
-        // The aux form reuses the three fields as three DMEM addresses — see
-        // alMainBusPull: aSetBuffer(A_AUX, AL_MAIN_R_OUT, AL_AUX_L_OUT, AL_AUX_R_OUT).
-        // The last one is NOT a count here.
-        sDryRight = w0 & 0xFFFF;
-        sWetLeft = (w1 >> 16) & 0xFFFF;
-        sWetRight = w1 & 0xFFFF;
-    } else {
-        sIn = w0 & 0xFFFF;
-        sOut = (w1 >> 16) & 0xFFFF;
-        sCount = w1 & 0xFFFF;
-    }
+    for (; n >= 8; n -= 8, l += 8, r += 8, d += 16) { const int16x8x2_t v = { { vld1q_s16(l), vld1q_s16(r) } }; vst2q_s16(d, v); }
+    for (; n > 0; n--) { *d++ = *l++; *d++ = *r++; }
 }
 
-static void op_setvol(u32 w0, u32 w1) {
-    u8 flags = (w0 >> 16) & 0xFF;
-    s16 v = (s16) (w0 & 0xFFFF);
-    u16 t = (w1 >> 16) & 0xFFFF;
-    u16 r = w1 & 0xFFFF;
-
-    if (flags & A_AUX) {
-        sDry = v;
-        sWet = (s16) r;
-    } else if (flags & A_VOL) {
-        sVol[(flags & A_LEFT) ? 0 : 1] = v;
-    } else {
-        // A_RATE: v is the envelope target, (t:r) the 16.16 per-sample step.
-        s32 idx = (flags & A_LEFT) ? 0 : 1;
-        sTarget[idx] = v;
-        sRate[idx] = (s32) (((u32) t << 16) | r);
-    }
-}
-
-static void op_clearbuff(u32 w0, u32 w1) {
-    u32 addr = w0 & 0xFFFFFF;
-    u32 count = w1 & 0xFFFF;
-
-    if (addr + count > DMEM_SIZE) {
-        count = DMEM_SIZE - addr;
-    }
-    memset(&sDmem[addr], 0, count);
-}
-
-static void op_dmemmove(u32 w0, u32 w1) {
-    u32 src = w0 & 0xFFFFFF;
-    u32 dst = (w1 >> 16) & 0xFFFF;
-    u32 count = w1 & 0xFFFF;
-
-    if (src + count > DMEM_SIZE || dst + count > DMEM_SIZE) {
-        return;
-    }
-    memmove(&sDmem[dst], &sDmem[src], count); // may overlap
-}
-
-static void op_loadbuff(u32 w1) {
-    u32 count = sCount;
-
-    if (sIn + count > DMEM_SIZE) {
-        count = DMEM_SIZE - sIn;
-    }
-    // Raw bytes. ADPCM frames stay a byte stream; RAW16 was swapped in the asset
-    // image already. See the header comment.
-    memcpy(&sDmem[sIn], rdram(w1), count);
-}
-
-static void op_savebuff(u32 w1) {
-    u32 count = sCount;
-
-    if (sOut + count > DMEM_SIZE) {
-        count = DMEM_SIZE - sOut;
-    }
-    memcpy(rdram(w1), &sDmem[sOut], count);
-}
-
-static void op_loadadpcm(u32 w0, u32 w1) {
-    // aLoadADPCM(pkt, c, d): count in w0 (24 bits), DRAM address in w1. Count is in
-    // BYTES; the table is s16 entries. Doubles as the POLEF coefficient load
-    // (alFilterNew does aLoadADPCM(32, fccoef)).
-    u32 count = w0 & 0xFFFFFF;
-    u32 entries = count >> 1;
-    const s16 *src = rdram(w1);
-    u32 i;
-
-    if (entries > 512) {
-        entries = 512;
-    }
-    // Host-native: the codebook was swapped with the rest of ALADPCMBook, and the
-    // POLEF coefficients are computed at runtime.
-    for (i = 0; i < entries; i++) {
-        sTable[i] = src[i];
-    }
-}
-
-// A_MIXER: out += in * gain, saturating. gain is s16 (0x7fff == ~1.0).
-static void op_mix(u32 w0, u32 w1) {
-    s16 gain = (s16) (w0 & 0xFFFF);
-    u16 dmemi = (w1 >> 16) & 0xFFFF;
-    u16 dmemo = w1 & 0xFFFF;
-    s16 *src = dmem16(dmemi);
-    s16 *dst = dmem16(dmemo);
-    s32 n = sCount >> 1; // bytes -> samples
-    s32 k;
-
-    for (k = 0; k < n; k++) {
-        dst[k] = clamp16(dst[k] + (((s32) src[k] * (s32) gain) >> 15));
-    }
-}
-
-// A_INTERLEAVE: weave two mono buffers into stereo at `out`. Writes 2*count bytes
-// (alSavePull sets count to the MONO byte count, then re-sets it to count<<2 before
-// the SAVEBUFF that follows).
-static void op_interleave(u32 w1) {
-    u16 leftAddr = (w1 >> 16) & 0xFFFF;
-    u16 rightAddr = w1 & 0xFFFF;
-    const s16 *l = dmem16(leftAddr);
-    const s16 *r = dmem16(rightAddr);
-    s16 *dst = dmem16(sOut);
-    s32 n = sCount >> 1; // samples per channel
-    s32 k;
-
-    for (k = 0; k < n; k++) {
-        dst[2 * k + 0] = l[k];
-        dst[2 * k + 1] = r[k];
-    }
-}
-
-// The RSP audio microcode's resampling filter: 64 phases of a 4-tap FIR. This is
-// the real thing, taken from the ucode (via sm64-port's mixer.c, which decodes the
-// same aspMain ABI we do). It replaces the linear interpolation this used to do —
-// linear is a cheap approximation that costs high-frequency aliasing, audible as
-// warble/grit on pitched notes.
-static const s16 sResampleTable[64][4] = {
+/* ---- the pitch: four samples around each place, through a filter for the 64th of a sample it is at */
+static const int16_t kTaps[64][4] = {
     {0x0c39, 0x66ad, 0x0d46, 0xffdf}, {0x0b39, 0x6696, 0x0e5f, 0xffd8},
     {0x0a44, 0x6669, 0x0f83, 0xffd0}, {0x095a, 0x6626, 0x10b4, 0xffc8},
     {0x087d, 0x65cd, 0x11f0, 0xffbf}, {0x07ab, 0x655e, 0x1338, 0xffb6},
@@ -255,380 +105,187 @@ static const s16 sResampleTable[64][4] = {
     {0xffd8, 0x0e5f, 0x6696, 0x0b39}, {0xffdf, 0x0d46, 0x66ad, 0x0c39}
 };
 
-
-
-// ---------------------------------------------------------------------------
-// A_RESAMPLE — pitch shift, 4-tap polyphase (ucode-accurate).
-//
-// The phase accumulator is 16.16: `pitch` from the command is a u16 that steps by
-// pitch*2 per output sample. The low 16 bits select one of 64 filter phases
-// (accu >> 10); the integer part advances the input window.
-//
-// State (16 s16 in RDRAM):
-//   [0..3] the 4 input samples at the window position — the filter needs 4 taps of
-//          history, and they must survive across command lists or every frame
-//          boundary is a discontinuity (i.e. a click)
-//   [4]    the fractional phase
-// ---------------------------------------------------------------------------
-static void op_resample(u32 w0, u32 w1) {
-    u8 flags = (w0 >> 16) & 0xFF;
-    u32 pitch = (w0 & 0xFFFF) << 1; // 16.16 step per output sample
-    s16 *state = rdram(w1);
-    const s16 *src = dmem16(sIn);
-    s16 *dst = dmem16(sOut);
-    s32 n = sCount >> 1; // output samples wanted
-    u32 accu;
-    s16 hist[4];
-    s32 pos = 0; // window start in the virtual stream (hist, then src)
-    s32 k;
-
-    if (flags & A_INIT) {
-        memset(hist, 0, sizeof(hist));
-        accu = 0;
-    } else {
-        memcpy(hist, &state[0], sizeof(hist));
-        accu = (u16) state[4];
-    }
-
-    // The virtual input stream is the 4 history samples followed by the DMEM input
-    // buffer, so the filter window is continuous across command lists.
-#define RESAMPLE_TAP(i) (((i) < 4) ? hist[i] : src[(i) - 4])
-
-    for (k = 0; k < n; k++) {
-        const s16 *tbl = sResampleTable[accu >> 10]; // 64 phases
-        s32 sample = ((RESAMPLE_TAP(pos + 0) * tbl[0] + 0x4000) >> 15) +
-                     ((RESAMPLE_TAP(pos + 1) * tbl[1] + 0x4000) >> 15) +
-                     ((RESAMPLE_TAP(pos + 2) * tbl[2] + 0x4000) >> 15) +
-                     ((RESAMPLE_TAP(pos + 3) * tbl[3] + 0x4000) >> 15);
-
-        dst[k] = clamp16(sample);
-
-        accu += pitch;
-        pos += accu >> 16;
-        accu &= 0xFFFF;
-    }
-
-    // Carry the window and the phase into the next command list.
-    for (k = 0; k < 4; k++) {
-        state[k] = RESAMPLE_TAP(pos + k);
-    }
-    state[4] = (s16) (u16) accu;
-
-#undef RESAMPLE_TAP
+static inline int32x4_t two_places(const int16_t *w, unsigned a, const int16_t *x, unsigned b)
+{
+    return vpaddlq_s16(vqrdmulhq_s16(vcombine_s16(vld1_s16(w), vld1_s16(x)), vcombine_s16(vld1_s16(kTaps[a]), vld1_s16(kTaps[b]))));
 }
 
-// ---------------------------------------------------------------------------
-// A_ADPCM — Nintendo 4-bit ADPCM, 16 samples per 9-byte frame.
-//
-// Frame: 1 header byte (scale in the high nibble, predictor index in the low), then
-// 8 bytes of 16 packed 4-bit nibbles.
-//
-// State is ADPCM_STATE (16 s16) = the last 16 samples decoded, which is also the
-// layout of ALADPCMloop.state in the bank (the 16 samples preceding a loop point) —
-// so A_LOOP can load it straight from there. That shared layout is why this is a
-// fixed format and not ours to choose.
-// ---------------------------------------------------------------------------
-static void op_adpcm(u32 w0, u32 w1) {
-    u8 flags = (w0 >> 16) & 0xFF;
-    s16 *state = rdram(w1);
-    const u8 *src = &sDmem[sIn];
-    s16 *dst = dmem16(sOut);
-    s32 outSamples = sCount >> 1;
-    s16 hist[16];
-    s32 produced = 0;
+void au_resample(unsigned f, unsigned pitch, void *state)
+{
+    int16_t *st = state, *d = S16(sOut), first[24];             /* the last four samples of before, and the first of the new ones */
+    const int16_t *s = S16(sIn), *w = first;
+    const uint32_t step = pitch << 1;
+    uint32_t at = f & F_INIT ? 0 : (uint16_t)st[4];
+    int n = (int)(sCount >> 1);
 
-    if (flags & A_INIT) {
-        memset(hist, 0, sizeof(hist));
-    } else if (flags & A_LOOP) {
-        memcpy(hist, rdram(sLoopAddr), sizeof(hist)); // loop-point context, from the bank
-    } else {
-        memcpy(hist, state, sizeof(hist));
-    }
-
-    // ABI contract (see alAdpcmPull): the OUTPUT buffer starts with the 16
-    // history samples, and decoded frames follow them. The SDK's delivered
-    // pointer is `outp + lastsam*2` (mid-frame: the leftover samples are
-    // re-delivered out of this block) or `outp + 32` (frame-aligned) — it is
-    // NEVER just `outp`. Omitting this block shears every voice's output by
-    // 16..32 bytes every frame, which is audible as constant broadband hash.
-    memcpy(dst, hist, sizeof(hist));
-    dst += 16;
-
-    // The two most recently decoded samples carry the prediction across frames (and
-    // across command lists, via `state`).
+    if (f & F_INIT) memset(first, 0, 8);
+    else memcpy(first, st, 8);
+    memcpy(first + 4, s, 40);
+    for (; n >= 4; n -= 4, d += 4)
     {
-        s32 l1 = hist[15];
-        s32 l2 = hist[14];
+        const uint32_t a = at, b = a + step, c = b + step, e = c + step;
 
-        while (produced < outSamples) {
-            u8 header = *src++;
-            s32 scale = header >> 4;
-            s32 predIdx = header & 0xF;
-            // order 2 => 16 coefficients per predictor: book1[8] then book2[8].
-            const s16 *book1 = &sTable[predIdx * 16];
-            const s16 *book2 = &sTable[predIdx * 16 + 8];
-            s32 residual[16];
-            s16 frame[16];
-            s32 i, j, k, half;
-
-            // 16 packed 4-bit residuals, sign-extended and scaled by 2^scale.
-            for (i = 0; i < 16; i++) {
-                u8 byte = src[i >> 1];
-                s32 nibble = (i & 1) ? (byte & 0xF) : (byte >> 4);
-
-                if (nibble > 7) {
-                    nibble -= 16;
-                }
-                residual[i] = (s16) (nibble << scale); // a 16-bit RSP lane
-            }
-            src += 8;
-
-            // VADPCM proper: each 8-sample half is an order-2 prediction from the
-            // previous two OUTPUT samples, convolved with the codebook, plus the
-            // contribution of the residuals already decoded within this half. It is
-            // not a 2-tap IIR — the codebook rows are 8 taps deep.
-            for (half = 0; half < 2; half++) {
-                for (j = 0; j < 8; j++) {
-                    s32 acc = (s32) book1[j] * l2 + (s32) book2[j] * l1;
-
-                    for (k = 0; k < j; k++) {
-                        acc += (s32) book2[j - k - 1] * residual[half * 8 + k];
-                    }
-                    acc = (acc >> 11) + residual[half * 8 + j];
-                    frame[half * 8 + j] = clamp16(acc);
-                }
-                l2 = frame[half * 8 + 6];
-                l1 = frame[half * 8 + 7];
-            }
-
-            // Whole frames, always — the emitter places buffers on 32-byte frame
-            // boundaries ((nframes+1)<<5 in alAdpcmPull) and consumes partial
-            // frames via the history block above, so writing past outSamples up
-            // to the frame edge is expected, not an overrun.
-            for (i = 0; i < 16; i++) {
-                dst[produced + i] = frame[i];
-            }
-            produced += 16;
-            memcpy(hist, frame, sizeof(hist));
-        }
-    }
-
-    memcpy(state, hist, sizeof(hist)); // carry into the next command list
-}
-
-// ---------------------------------------------------------------------------
-// A_ENVMIXER — the volume/pan/envelope stage, and the only opcode with four
-// outputs: dry L/R (the main bus) and wet L/R (the reverb bus).
-//
-// State (40 bytes in RDRAM, layout ours): the ENTIRE parameter set, not just the
-// volume accumulators. alEnvmixerPull only emits the aSetVolume latches on a
-// voice's A_INIT frame (or after a param event resets e->first); every steady
-// frame is a bare aEnvMixer(A_CONTINUE) that expects targets, rates and dry/wet
-// to come back out of this state block. Reading the global latches on CONTINUE
-// instead means "whatever voice's SETVOLs ran last" — cross-voice envelope, pan
-// and reverb-send contamination on every continuing voice.
-//
-//   [0..1] volAccu L (16.16)   [2..3] volAccu R
-//   [4]    target L            [5]    target R
-//   [6..7] rate L (16.16)      [8..9] rate R
-//   [10]   dry                 [11]   wet
-// ---------------------------------------------------------------------------
-static void op_envmixer(u32 w0, u32 w1) {
-    u8 flags = (w0 >> 16) & 0xFF;
-    s16 *state = rdram(w1);
-    const s16 *src = dmem16(sIn);
-    s16 *dryL = dmem16(sOut);
-    s16 *dryR = dmem16(sDryRight);
-    s16 *wetL = dmem16(sWetLeft);
-    s16 *wetR = dmem16(sWetRight);
-    s32 n = sCount >> 1;
-    s32 volAccu[2];
-    s32 target[2], rate[2], dry, wet;
-    s32 k;
-
-    if (flags & A_INIT) {
-        volAccu[0] = (s32) sVol[0] << 16;
-        volAccu[1] = (s32) sVol[1] << 16;
-        target[0] = sTarget[0];
-        target[1] = sTarget[1];
-        rate[0] = sRate[0];
-        rate[1] = sRate[1];
-        dry = sDry;
-        wet = sWet;
-    } else {
-        volAccu[0] = ((s32) (u16) state[0] << 16) | (u16) state[1];
-        volAccu[1] = ((s32) (u16) state[2] << 16) | (u16) state[3];
-        target[0] = state[4];
-        target[1] = state[5];
-        rate[0] = (s32) (((u32) (u16) state[6] << 16) | (u16) state[7]);
-        rate[1] = (s32) (((u32) (u16) state[8] << 16) | (u16) state[9]);
-        dry = state[10];
-        wet = state[11];
-    }
-
-    for (k = 0; k < n; k++) {
-        s32 s = src[k];
-        s32 vl = volAccu[0] >> 16;
-        s32 vr = volAccu[1] >> 16;
-        s32 l = (s * vl) >> 15;
-        s32 r = (s * vr) >> 15;
-
-        dryL[k] = clamp16(dryL[k] + ((l * dry) >> 15));
-        dryR[k] = clamp16(dryR[k] + ((r * dry) >> 15));
-        if (flags & A_AUX) {
-            wetL[k] = clamp16(wetL[k] + ((l * wet) >> 15));
-            wetR[k] = clamp16(wetR[k] + ((r * wet) >> 15));
-        }
-
-        // Ramp toward the target, PER SAMPLE, at rate/8.
-        //
-        // The rate is a signed 16.16 step per 8-SAMPLE GROUP (see _getRate() in
-        // env.c: (tgt - vol) / count, times 8; _getVol() mirrors it as
-        // `ivol += r * samples / 8`). Two wrong ways to apply it, both audible:
-        // stepping the full rate every sample ramps 8x too fast (notes cut out
-        // early), and stepping it once per group turns every fast attack/release
-        // into a 2.75kHz staircase — a click every 8 samples, which en masse
-        // sounds like static. The ucode interpolates inside the group (sm64-port's
-        // envmixer computes all 8 per-sample volumes); rate>>3 per sample is the
-        // same slope, smooth, and clamped at the target either way.
-        //
-        // In 64 bits: a zero-length segment (a note with no attack, a volume set
-        // at once) has the largest rate _getRate() makes, a step of ~4096 a
-        // sample, and near full volume a 32-bit sum wrapped negative, missed the
-        // target and ramped round again for the rest of the note -- a buzz the
-        // RSP, which saturates, never makes.
+        if (a >> 16 >= 4) w = s - 4;
         {
-            s32 i;
+            const int32x4_t p = two_places(&w[a >> 16], a >> 10 & 63, &w[b >> 16], b >> 10 & 63), q = two_places(&w[c >> 16], c >> 10 & 63, &w[e >> 16], e >> 10 & 63);
 
-            for (i = 0; i < 2; i++) {
-                s64 v, to;
+            vst1_s16(d, vqmovn_s32(vcombine_s32(vpadd_s32(vget_low_s32(p), vget_high_s32(p)), vpadd_s32(vget_low_s32(q), vget_high_s32(q)))));
+        }
+        at = e + step;
+    }
+    for (; n > 0; n--, at += step)
+    {
+        const int16_t *x = (at >> 16 >= 4 ? s - 4 : first) + (at >> 16), *t = kTaps[at >> 10 & 63];
 
-                if (rate[i] == 0) {
-                    continue; // steady volume: hold it, don't snap to the target
-                }
-                v = (s64) volAccu[i] + (rate[i] >> 3);
-                to = (s64) target[i] << 16;
-                if (rate[i] > 0 ? v > to : v < to) {
-                    v = to;
-                }
-                volAccu[i] = (s32) v;
+        *d++ = clamp16((x[0] * t[0] + 0x4000 >> 15) + (x[1] * t[1] + 0x4000 >> 15) + (x[2] * t[2] + 0x4000 >> 15) + (x[3] * t[3] + 0x4000 >> 15));
+    }
+    memcpy(st, (at >> 16 >= 4 ? s - 4 : first) + (at >> 16), 8);
+    st[4] = (int16_t)at;
+}
+
+/* ---- 4-bit ADPCM: 9 bytes, 16 samples. Each half of a frame is foretold from the last two samples; the book has what each of those, and each sample's
+ * difference, does to the ones after it. The 16 samples of before come out first: the library takes what it hasn't used of them from there. */
+static inline int16x8_t half(int16x8_t res, int32x4_t lo, int32x4_t hi, int16x8_t b2)
+{
+    const int16x8_t z = vdupq_n_s16(0);
+    const int16x4_t rl = vget_low_s16(res), rh = vget_high_s16(res);
+    int16x8_t s;
+
+    lo = vaddq_s32(lo, vshll_n_s16(rl, 11));
+    hi = vaddq_s32(hi, vshll_n_s16(rh, 11));
+#define STEP(k, r, l) s = vextq_s16(z, b2, 8 - (k)); lo = vmlal_lane_s16(lo, vget_low_s16(s), r, l); hi = vmlal_lane_s16(hi, vget_high_s16(s), r, l);
+    STEP(1, rl, 0) STEP(2, rl, 1) STEP(3, rl, 2)
+#undef STEP
+#define STEP(k, r, l) s = vextq_s16(z, b2, 8 - (k)); hi = vmlal_lane_s16(hi, vget_high_s16(s), r, l);
+    STEP(4, rl, 3) STEP(5, rh, 0) STEP(6, rh, 1) STEP(7, rh, 2)
+#undef STEP
+    return vcombine_s16(vqshrn_n_s32(lo, 11), vqshrn_n_s32(hi, 11));
+}
+
+void au_adpcm(unsigned f, void *state)
+{
+    const uint8_t *s = &sB[sIn & (SIZE - 1)];
+    int16_t *d = S16(sOut);
+    int n = (int)(sCount >> 1);
+    int16x8_t last;
+
+    if (f & F_INIT) memset(d, 0, 32);
+    else memcpy(d, f & F_LOOP ? sLoop : state, 32);
+    d += 16;
+    last = vld1q_s16(d - 8);
+    for (; n > 0; n -= 16, s += 9, d += 16)
+    {
+        const int16_t *book = &sBook[(s[0] & 15) * 16];
+        const int16x8_t b1 = vld1q_s16(book), b2 = vld1q_s16(book + 8), shift = vdupq_n_s16(s[0] >> 4);
+        const int8x8_t v = vreinterpret_s8_u8(vld1_u8(s + 1));
+        const int8x8x2_t nib = vzip_s8(vshr_n_s8(v, 4), vshr_n_s8(vshl_n_s8(v, 4), 4));
+        int k;
+
+        for (k = 0; k < 2; k++)
+        {
+            const int16x4_t t = vget_high_s16(last);
+            const int32x4_t lo = vmlal_lane_s16(vmull_lane_s16(vget_low_s16(b1), t, 2), vget_low_s16(b2), t, 3);
+            const int32x4_t hi = vmlal_lane_s16(vmull_lane_s16(vget_high_s16(b1), t, 2), vget_high_s16(b2), t, 3);
+
+            last = half(vshlq_s16(vmovl_s8(nib.val[k]), shift), lo, hi, b2);
+            vst1q_s16(d + 8 * k, last);
+        }
+    }
+    memcpy(state, d - 16, 32);
+}
+
+/* ---- the volume: left and right each going towards a target, a step a sample; then the shares that go to the mix and to the reverb */
+typedef struct Env { int32_t vol[2]; int16_t target[2]; int32_t rate[2]; int16_t dry, wet; } Env;
+
+static inline int16x8_t ramp(int32_t *vol, int32_t rate, int32_t to)
+{
+    /* the next eight, and where that leaves it (the sums hold at the ends of 32 bits, and at the target) */
+    static const int32_t k0[4] = { 0, 1, 2, 3 };
+    const int32_t step = rate >> 3;
+    const int32x4_t st = vdupq_n_s32(step), t = vdupq_n_s32(to);
+    int32x4_t a = vqaddq_s32(vdupq_n_s32(*vol), vmulq_s32(vld1q_s32(k0), st)), b = vqaddq_s32(a, vshlq_n_s32(st, 2));
+    int32_t v = *vol;
+
+    if (rate > 0) { a = vminq_s32(a, t); b = vminq_s32(b, t); }
+    else { a = vmaxq_s32(a, t); b = vmaxq_s32(b, t); }
+    {
+        const int64_t e = (int64_t)v + 8ll * step;
+
+        *vol = rate > 0 ? (e > to ? to : (int32_t)e) : (e < to ? to : (int32_t)e);
+    }
+    return vcombine_s16(vshrn_n_s32(a, 16), vshrn_n_s32(b, 16));
+}
+
+void au_envelope(unsigned f, void *state)
+{
+    Env e;
+    int16_t *s = S16(sIn), *dl = S16(sOut), *dr = S16(sDryR), *wl = S16(sWetL), *wr = S16(sWetR);
+    int32_t to[2];
+    int n = (int)(sCount >> 1), i, moving[2];
+    const int aux = f & F_AUX;
+
+    if (f & F_INIT)
+    {
+        for (i = 0; i < 2; i++) { e.vol[i] = (int32_t)sVol[i] * 65536; e.target[i] = sTarget[i]; e.rate[i] = sRate[i]; }
+        e.dry = sDry;
+        e.wet = sWet;
+    }
+    else memcpy(&e, state, sizeof(e));
+    for (i = 0; i < 2; i++)
+    {
+        to[i] = (int32_t)e.target[i] * 65536;
+        moving[i] = e.rate[i] != 0;
+    }
+#define ONE() do { \
+        const int32_t l = *s * (e.vol[0] >> 16) >> 15, r = *s * (e.vol[1] >> 16) >> 15; \
+        *dl = clamp16(*dl + (l * e.dry >> 15)); *dr = clamp16(*dr + (r * e.dry >> 15)); \
+        if (aux) { *wl = clamp16(*wl + (l * e.wet >> 15)); *wr = clamp16(*wr + (r * e.wet >> 15)); } \
+        for (i = 0; i < 2; i++) if (moving[i]) \
+        { \
+            int64_t v = (int64_t)e.vol[i] + (e.rate[i] >> 3); \
+            if (e.rate[i] > 0 ? v > to[i] : v < to[i]) v = to[i]; \
+            e.vol[i] = (int32_t)v; \
+        } \
+        s++; dl++; dr++; wl++; wr++; n--; } while (0)
+    /* one that starts past its target is brought back to it after the first sample */
+    if (n > 0 && ((moving[0] && (e.rate[0] > 0 ? e.vol[0] > to[0] : e.vol[0] < to[0])) || (moving[1] && (e.rate[1] > 0 ? e.vol[1] > to[1] : e.vol[1] < to[1])))) ONE();
+    {
+        int16x8_t vl = vdupq_n_s16((int16_t)(e.vol[0] >> 16)), vr = vdupq_n_s16((int16_t)(e.vol[1] >> 16));
+
+        for (; n >= 8; n -= 8, s += 8, dl += 8, dr += 8, wl += 8, wr += 8)
+        {
+            const int16x8_t x = vld1q_s16(s);
+            int16x8_t l, r;
+
+            /* (each stands still once it has got there) */
+            if (moving[0]) { if (e.vol[0] == to[0]) { moving[0] = 0; vl = vdupq_n_s16(e.target[0]); } else vl = ramp(&e.vol[0], e.rate[0], to[0]); }
+            if (moving[1]) { if (e.vol[1] == to[1]) { moving[1] = 0; vr = vdupq_n_s16(e.target[1]); } else vr = ramp(&e.vol[1], e.rate[1], to[1]); }
+            l = vqdmulhq_s16(x, vl);
+            r = vqdmulhq_s16(x, vr);
+            vst1q_s16(dl, vqaddq_s16(vld1q_s16(dl), vqdmulhq_n_s16(l, e.dry)));
+            vst1q_s16(dr, vqaddq_s16(vld1q_s16(dr), vqdmulhq_n_s16(r, e.dry)));
+            if (aux)
+            {
+                vst1q_s16(wl, vqaddq_s16(vld1q_s16(wl), vqdmulhq_n_s16(l, e.wet)));
+                vst1q_s16(wr, vqaddq_s16(vld1q_s16(wr), vqdmulhq_n_s16(r, e.wet)));
             }
         }
     }
-
-    state[0] = (s16) (u16) (volAccu[0] >> 16);
-    state[1] = (s16) (u16) (volAccu[0] & 0xFFFF);
-    state[2] = (s16) (u16) (volAccu[1] >> 16);
-    state[3] = (s16) (u16) (volAccu[1] & 0xFFFF);
-    state[4] = (s16) target[0];
-    state[5] = (s16) target[1];
-    state[6] = (s16) (u16) ((u32) rate[0] >> 16);
-    state[7] = (s16) (u16) ((u32) rate[0] & 0xFFFF);
-    state[8] = (s16) (u16) ((u32) rate[1] >> 16);
-    state[9] = (s16) (u16) ((u32) rate[1] & 0xFFFF);
-    state[10] = (s16) dry;
-    state[11] = (s16) wet;
+    while (n > 0) ONE();
+    memcpy(state, &e, sizeof(e));
 }
 
-// A_POLEF — the reverb bus's lowpass. Coefficients come from the table loaded by
-// the LOADADPCM immediately before it (_filterBuffer: aLoadADPCM(32, fccoef)).
-//
-// The coefficient vector _init_lpfilter builds is fccoef[0..7] = 0, fccoef[8] = fc
-// and fccoef[9..15] = fc², fc³, … — the powers exist so the ucode can run its
-// 8-samples-at-a-time ADPCM predictor over the block, but the filter they encode
-// is exactly the one-pole recursion y[n] = gain·x[n] + fc·y[n-1]. Implement that
-// directly. Everything is Q14 (SCALE = 16384 in drvrnew.c; fgain = SCALE - fc, so
-// DC gain is unity).
-static void op_polef(u32 w0, u32 w1) {
-    u8 flags = (w0 >> 16) & 0xFF;
-    s16 gain = (s16) (w0 & 0xFFFF);
-    s16 *state = rdram(w1);
-    s16 *src = dmem16(sIn);
-    s16 *dst = dmem16(sOut);
-    s32 fc = sTable[8];
-    s32 n = sCount >> 1;
-    s32 y1;
-    s32 k;
+/* the reverb's low-pass: y = gain x + fc y' */
+void au_lowpass(unsigned f, int gain, void *state)
+{
+    int16_t *st = state;
+    const int16_t *s = S16(sIn);
+    int16_t *d = S16(sOut);
+    const int32_t fc = sBook[8];
+    int32_t y = f & F_INIT ? 0 : st[0];
+    int n = (int)(sCount >> 1);
 
-    if (flags & A_INIT) {
-        y1 = 0;
-    } else {
-        y1 = state[0];
-    }
-
-    for (k = 0; k < n; k++) {
-        y1 = clamp16(((s32) src[k] * (s32) gain + fc * y1) >> 14);
-        dst[k] = (s16) y1;
-    }
-
-    state[0] = (s16) y1;
-    state[1] = 0;
-}
-
-// ---------------------------------------------------------------------------
-// The interpreter
-// ---------------------------------------------------------------------------
-void pc_audio_hle_run(void *cmdList, s32 cmdLen, void *outBuf, s32 frameSamples) {
-    const u32 *cmd = cmdList;
-    s32 i;
-
-    (void) outBuf;      // the list SAVEBUFFs into it itself
-    (void) frameSamples;
-
-    for (i = 0; i < cmdLen; i++) {
-        u32 w0 = cmd[2 * i + 0];
-        u32 w1 = cmd[2 * i + 1];
-        u32 op = w0 >> 24;
-
-        switch (op) {
-            case A_SPNOOP:
-                break;
-            case A_SEGMENT:
-                break; // segment 0, base 0 — addresses are already absolute
-            case A_SETBUFF:
-                op_setbuff(w0, w1);
-                break;
-            case A_SETVOL:
-                op_setvol(w0, w1);
-                break;
-            case A_CLEARBUFF:
-                op_clearbuff(w0, w1);
-                break;
-            case A_DMEMMOVE:
-                op_dmemmove(w0, w1);
-                break;
-            case A_LOADBUFF:
-                op_loadbuff(w1);
-                break;
-            case A_SAVEBUFF:
-                op_savebuff(w1);
-                break;
-            case A_LOADADPCM:
-                op_loadadpcm(w0, w1);
-                break;
-            case A_SETLOOP:
-                sLoopAddr = w1;
-                break;
-            case A_ADPCM:
-                op_adpcm(w0, w1);
-                break;
-            case A_RESAMPLE:
-                op_resample(w0, w1);
-                break;
-            case A_ENVMIXER:
-                op_envmixer(w0, w1);
-                break;
-            case A_MIXER:
-                op_mix(w0, w1);
-                break;
-            case A_INTERLEAVE:
-                op_interleave(w1);
-                break;
-            case A_POLEF:
-                op_polef(w0, w1);
-                break;
-            default:
-                break;
-        }
-    }
+    for (; n > 0; n--) { y = clamp16(*s++ * gain + fc * y >> 14); *d++ = (int16_t)y; }
+    st[0] = (int16_t)y;
+    st[1] = 0;
 }

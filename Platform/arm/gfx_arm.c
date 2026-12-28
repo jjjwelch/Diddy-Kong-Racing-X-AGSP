@@ -601,11 +601,12 @@ static float space_shift(void)
 static float fmax2(float a, float b) { return a > b ? a : b; }
 static float fmin2(float a, float b) { return a < b ? a : b; }
 
-/* the part of the screen that is drawn to; 0 when there is none */
-static int scissor(int mode, int16_t *out)
+/* the part of the screen that is drawn to; 0 when there is none. (Rectangles don't know of the viewport.) */
+static int scissor(int mode, int flat, int16_t *out)
 {
     float xs, xo, ys, yo;
-    const float x0 = fmax2(sScis[0], sVpClip[0]), y0 = fmax2(sScis[1], sVpClip[1]), x1 = fmin2(sScis[2], sVpClip[2]), y1 = fmin2(sScis[3], sVpClip[3]);
+    const float x0 = flat ? sScis[0] : fmax2(sScis[0], sVpClip[0]), y0 = flat ? sScis[1] : fmax2(sScis[1], sVpClip[1]);
+    const float x1 = flat ? sScis[2] : fmin2(sScis[2], sVpClip[2]), y1 = flat ? sScis[3] : fmin2(sScis[3], sVpClip[3]);
     int l, t, r, b;
 
     screen_map(mode, &xs, &xo, &ys, &yo);
@@ -615,7 +616,7 @@ static int scissor(int mode, int16_t *out)
     {
         /* the N64 screen's edges are the screen's: 2D that is widened isn't cut back to 4:3 */
         if (x0 > -0.5f && x0 <= 0.0f) l = 0;
-        if (x1 >= 320.0f && x1 < 320.5f) r = sW;
+        if (x1 >= 320.0f && x1 < (flat ? 321.5f : 320.5f)) r = sW;
     }
     else if (mode == GFX_WIDE_OFF)
     {
@@ -732,7 +733,7 @@ static void material(int textured, int mode, int flat)
     sM.gen = sTexGen;
     sM.m = NULL;
     sDirty = 0;
-    if (!scissor(mode, w.sc)) return;
+    if (!scissor(mode, flat, w.sc)) return;
     if (t0 && (c->two || c->water))
     {
         t1 = tile_texture(&sTile[1]);
@@ -1100,7 +1101,7 @@ static void quad(float x0, float y0, float x1, float y1, float u0, float v0, flo
         int k;
 
         pixel_place(&p, mode, dx);
-        if (scissor(mode, sc) && sc[0] == 0 && sc[1] == 0 && sc[2] == sW && sc[3] == sH && x0 * p.ax + p.bx <= -0.999f && x1 * p.ax + p.bx >= 0.99f &&
+        if (scissor(mode, 1, sc) && sc[0] == 0 && sc[1] == 0 && sc[2] == sW && sc[3] == sH && x0 * p.ax + p.bx <= -0.999f && x1 * p.ax + p.bx >= 0.99f &&
             y0 * p.ay + p.by >= 0.999f && y1 * p.ay + p.by <= -0.99f && (fill || (c->constant && v >> 24 == 255)))
         {
             for (k = 0; k < 3; k++) sF->bg[k] = (float)(v >> (8 * k) & 255) / 255.0f;

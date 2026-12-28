@@ -154,6 +154,16 @@ void pc_asset_swap16_region(u32 romOffset, u32 numBytes) {
     pc_swap16_buf(sAssetsBin + offset, numBytes);
 }
 
+// Where some of the asset data is, for reading in place; NULL outside it.
+void *pc_asset_at(u32 romOffset, s32 numBytes) {
+    u32 offset = romOffset - (u32) (uintptr_t) __ASSETS_LUT_END;
+
+    if (sAssetsBin == NULL || romOffset < (u32) (uintptr_t) __ASSETS_LUT_END || offset + numBytes > sAssetsBinSize) {
+        return NULL;
+    }
+    return sAssetsBin + offset;
+}
+
 void pc_dmacopy(u32 romOffset, u32 ramAddress, s32 numBytes) {
     assets_init();
 

@@ -16,7 +16,9 @@ def cc(path, inc):
 src = open(os.path.join(HERE, "testsdl.c")).read()
 sdl = sum([["--redefine-sym", "SDL_%s=TS_%s" % (n, n)] for n in sorted(set(re.findall(r"\bTS_(\w+)\(", src)))], [])
 objs = [cc(os.path.join(HERE, "testsdl.c"), ["-I", os.environ.get("KHR", "/tmp/sdl2/src/video/khronos")] + plat), cc(os.path.join(HERE, "testgame.c"), plat)]
-if ref: objs += [cc("Platform/xbox/dkr_dl.c", game), cc("tools/xbox/hosttest/gfx_soft.c", plat), cc(os.path.join(HERE, "refglue.c"), plat)]
+if ref:
+    subprocess.check_call(["arm-linux-gnueabihf-objcopy", "--redefine-sym", "gfx_draw_tris=R_gfx_draw_tris", "--redefine-sym", "gfx_frame_begin=R_gfx_frame_begin", cc("Platform/xbox/dkr_dl.c", game), os.path.join(W, "dl.o")])
+    objs += [os.path.join(W, "dl.o"), cc("tools/xbox/hosttest/gfx_soft.c", plat), cc(os.path.join(HERE, "refglue.c"), plat)]
 for s in X.GAME_SOURCES + X.LIBULTRA_SOURCES + B.HOST + B.ARM:
     b = s.replace("/", "__") + ".o"; o = os.path.join(D, "obj_" + v, b); red = []
     if ref and s.endswith("gfx_arm.c"): continue

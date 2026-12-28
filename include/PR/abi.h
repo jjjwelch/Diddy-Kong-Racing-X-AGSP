@@ -269,6 +269,9 @@ typedef short ENVMIX_STATE[40];
  * Macros to assemble the audio command list
  */
 
+#ifdef TARGET_ARM
+#include "../../Platform/arm/audio_arm.h" /* the console: done at once, no list */
+#else
 #define	aADPCMdec(pkt, f, s)						\
 {									\
 	Acmd *_a = (Acmd *)pkt;						\
@@ -401,6 +404,7 @@ typedef short ENVMIX_STATE[40];
 	_a->words.w0 = _SHIFTL(A_LOADADPCM, 24, 8) | _SHIFTL(c, 0, 24);	\
         _a->words.w1 = (unsigned int) d;                                \
 }
+#endif /* TARGET_ARM */
 
 #endif /* _LANGUAGE_C */
 
