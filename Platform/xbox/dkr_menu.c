@@ -78,7 +78,11 @@
 #define REPEAT_EVERY 6
 
 enum { PAGE_MAIN, PAGE_CONTROLS, PAGE_CAPTURE, PAGE_OPTIONS, PAGE_CONFIRM };
+#ifdef TARGET_ARM // (the console's launcher starts the game again)
+enum { ROW_RESUME, ROW_CONTROLS, ROW_OPTIONS, ROW_EXIT, ROW_COUNT, ROW_RESTART };
+#else
 enum { ROW_RESUME, ROW_CONTROLS, ROW_OPTIONS, ROW_RESTART, ROW_EXIT, ROW_COUNT };
+#endif
 // the Controls page's rows after the N64's buttons
 enum { LIST_RUMBLE = DKR_PAD_COUNT, LIST_RESET, LIST_BACK, LIST_COUNT };
 
@@ -452,11 +456,19 @@ static void more_marks(int rows) {
 }
 
 static void draw_main(void) {
+#ifdef TARGET_ARM
+    static const char *const kRows[ROW_COUNT] = { "Back to the game", "Controls", "Options", "Leave the game" };
+#else
     static const char *const kRows[ROW_COUNT] = { "Back to the game", "Controls", "Options", "Restart game",
                                                   "Exit to dashboard" };
+#endif
     int i;
 
+#ifdef TARGET_ARM
+    panel("Diddy Kong Racing");
+#else
     panel("Diddy Kong Racing-X");
+#endif
     for (i = 0; i < ROW_COUNT; i++) {
         row(ROWS_Y + i * ROW_STEP, ROW_HALF, kRows[i], sCursor == i);
     }
@@ -549,10 +561,16 @@ static void draw_options(void) {
     }
 }
 
+#ifdef TARGET_ARM
+#define EXIT_TITLE "Leave the game?"
+#else
+#define EXIT_TITLE "Exit to dashboard?"
+#endif
+
 static void draw_confirm(void) {
     int restart = sConfirmRow == ROW_RESTART;
 
-    panel(restart ? "Restart game?" : "Exit to dashboard?");
+    panel(restart ? "Restart game?" : EXIT_TITLE);
     text(OVL_FONT_BODY, CENTRE_X, ROWS_Y + 20.0f, "Anything not saved will be lost.", C_LABEL, OVL_ALIGN_CENTRE);
     row(ROWS_Y + ROW_STEP * 2.0f, ROW_HALF, "No, go back", sCursor == 0);
     row(ROWS_Y + ROW_STEP * 3.0f, ROW_HALF, restart ? "Yes, restart" : "Yes, exit", sCursor == 1);

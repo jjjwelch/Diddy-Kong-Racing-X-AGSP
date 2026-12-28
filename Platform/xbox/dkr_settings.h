@@ -95,6 +95,8 @@ enum {
 unsigned int dkr_control(int pad);
 void dkr_control_set(int pad, unsigned int inputs);
 void dkr_controls_reset(void);
+// whether the inputs on it are other than those it starts on
+int dkr_control_moved(int pad);
 // the Xbox inputs held, as the N64's buttons (dkr_host.h's HOST_BTN_*)
 unsigned int dkr_controls_buttons(unsigned int inputs);
 const char *dkr_control_name(int pad);

@@ -72,7 +72,7 @@ void osAiSetNextBuffer(void *buf, uint32_t size) {
         sRing[at] = src[i * 2];
         sRing[at + 1] = src[i * 2 + 1];
     }
-    __asm__ volatile("" ::: "memory"); // the samples land before the count
+    __sync_synchronize(); // the samples land before the count
     sHead = head + frames;
 }
 
@@ -131,6 +131,8 @@ int dkr_audio_render(int16_t *out, int frames) {
     uint32_t have = ring_frames();
     int i;
 
+    __sync_synchronize(); // the count, before the samples it stands for
+
     if (have > (uint32_t) frames) {
         have = frames;
     }
@@ -142,7 +144,7 @@ int dkr_audio_render(int16_t *out, int frames) {
     }
     // short (the game is starting, or held up): silence
     memset(out + have * 2, 0, (frames - have) * BYTES_PER_FRAME);
-    __asm__ volatile("" ::: "memory"); // read before the count frees them
+    __sync_synchronize(); // read before the count frees them
     sTail = tail + have;
     return (int) have;
 }

@@ -9,7 +9,11 @@
 #include "dkr_settings.h"
 
 #define SETTINGS_MAGIC "DKRS"
+#ifdef TARGET_ARM
+#define SETTINGS_VERSION 4 // the console's: 3's, with its own controls
+#else
 #define SETTINGS_VERSION 3 // 2: widescreen, first of all; 3: the controls
+#endif
 #define SETTINGS_SLOTS 32 // room for settings to come, in the same file
 #define CONTROL_SLOTS 16  // and for the controls
 #define SETTINGS_V2_SIZE 40 // the file before the controls (versions 1 and 2)
@@ -45,6 +49,19 @@ static const struct {
     unsigned short bit;
     unsigned int inputs;
 } sPads[DKR_PAD_COUNT] = {
+#ifdef TARGET_ARM
+    // the console's pads: B on the left button, Z on the right one and L1 and L2, R on R1 and R2
+    [DKR_PAD_A] = { "A", HOST_BTN_A, DKR_IN_BIT(DKR_IN_A) },
+    [DKR_PAD_B] = { "B", HOST_BTN_B, DKR_IN_BIT(DKR_IN_X) },
+    [DKR_PAD_Z] = { "Z", HOST_BTN_Z, DKR_IN_BIT(DKR_IN_B) | DKR_IN_BIT(DKR_IN_WHITE) | DKR_IN_BIT(DKR_IN_LT) },
+    [DKR_PAD_R] = { "R", HOST_BTN_R, DKR_IN_BIT(DKR_IN_BLACK) | DKR_IN_BIT(DKR_IN_RT) },
+    [DKR_PAD_L] = { "L", HOST_BTN_L, DKR_IN_BIT(DKR_IN_LCLICK) }, // (the game never reads it)
+    [DKR_PAD_START] = { "Start", HOST_BTN_START, DKR_IN_BIT(DKR_IN_START) },
+    [DKR_PAD_CUP] = { "C-Up", HOST_BTN_CUP, DKR_IN_BIT(DKR_IN_Y) | DKR_IN_BIT(DKR_IN_RUP) },
+    [DKR_PAD_CDOWN] = { "C-Down", HOST_BTN_CDOWN, DKR_IN_BIT(DKR_IN_RDOWN) },
+    [DKR_PAD_CLEFT] = { "C-Left", HOST_BTN_CLEFT, DKR_IN_BIT(DKR_IN_RLEFT) },
+    [DKR_PAD_CRIGHT] = { "C-Right", HOST_BTN_CRIGHT, DKR_IN_BIT(DKR_IN_RRIGHT) },
+#else
     [DKR_PAD_A] = { "A", HOST_BTN_A, DKR_IN_BIT(DKR_IN_A) },
     [DKR_PAD_B] = { "B", HOST_BTN_B, DKR_IN_BIT(DKR_IN_B) },
     [DKR_PAD_Z] = { "Z", HOST_BTN_Z, DKR_IN_BIT(DKR_IN_X) | DKR_IN_BIT(DKR_IN_LT) },
@@ -55,6 +72,7 @@ static const struct {
     [DKR_PAD_CDOWN] = { "C-Down", HOST_BTN_CDOWN, DKR_IN_BIT(DKR_IN_BLACK) | DKR_IN_BIT(DKR_IN_RDOWN) },
     [DKR_PAD_CLEFT] = { "C-Left", HOST_BTN_CLEFT, DKR_IN_BIT(DKR_IN_RLEFT) },
     [DKR_PAD_CRIGHT] = { "C-Right", HOST_BTN_CRIGHT, DKR_IN_BIT(DKR_IN_WHITE) | DKR_IN_BIT(DKR_IN_RRIGHT) },
+#endif
     [DKR_PAD_UP] = { "D-Pad Up", HOST_BTN_UP, DKR_IN_BIT(DKR_IN_UP) },
     [DKR_PAD_DOWN] = { "D-Pad Down", HOST_BTN_DOWN, DKR_IN_BIT(DKR_IN_DOWN) },
     [DKR_PAD_LEFT] = { "D-Pad Left", HOST_BTN_LEFT, DKR_IN_BIT(DKR_IN_LEFT) },
@@ -62,6 +80,16 @@ static const struct {
 };
 
 static const char *const sInputNames[DKR_IN_COUNT] = {
+#ifdef TARGET_ARM // (a PlayStation pad's names, an Xbox pad's, by where they are)
+    [DKR_IN_A] = "A / Cross",
+    [DKR_IN_B] = "B / Circle",
+    [DKR_IN_X] = "X / Square",
+    [DKR_IN_Y] = "Y / Triangle",
+    [DKR_IN_BLACK] = "R1",
+    [DKR_IN_WHITE] = "L1",
+    [DKR_IN_LT] = "L2",
+    [DKR_IN_RT] = "R2",
+#else
     [DKR_IN_A] = "A",
     [DKR_IN_B] = "B",
     [DKR_IN_X] = "X",
@@ -70,6 +98,7 @@ static const char *const sInputNames[DKR_IN_COUNT] = {
     [DKR_IN_WHITE] = "White",
     [DKR_IN_LT] = "Left trigger",
     [DKR_IN_RT] = "Right trigger",
+#endif
     [DKR_IN_START] = "Start",
     [DKR_IN_BACK] = "Back",
     [DKR_IN_LCLICK] = "Left click",
@@ -95,6 +124,15 @@ static void controls_default(void) {
     }
 }
 
+// the settings without a file: each one's first value, but that the console starts in widescreen
+static void settings_default(void) {
+    memset(&sImage, 0, sizeof(sImage));
+#ifdef TARGET_ARM
+    sImage.values[DKR_SET_WIDESCREEN] = DKR_WIDESCREEN_ON;
+#endif
+    controls_default();
+}
+
 static void settings_init(void) {
     int i;
 
@@ -112,15 +150,17 @@ static void settings_init(void) {
         controls_default();
     }
     if (memcmp(sImage.magic, SETTINGS_MAGIC, sizeof(sImage.magic)) != 0) {
-        memset(&sImage, 0, sizeof(sImage));
-        controls_default();
+        settings_default();
+#ifdef TARGET_ARM
+    } else if (sImage.version == 3) {
+        controls_default(); // (the earlier console version's: other inputs under the same names)
+#endif
     } else if (sImage.version == 1) {
         // version 1 had no widescreen: its settings move one on, widescreen off
         memmove(&sImage.values[1], &sImage.values[0], SETTINGS_SLOTS - 1);
         sImage.values[0] = DKR_WIDESCREEN_OFF;
     } else if (sImage.version != 2 && sImage.version != SETTINGS_VERSION) {
-        memset(&sImage, 0, sizeof(sImage));
-        controls_default();
+        settings_default();
     }
     memcpy(sImage.magic, SETTINGS_MAGIC, sizeof(sImage.magic));
     sImage.version = SETTINGS_VERSION;
@@ -182,6 +222,11 @@ const char *dkr_setting_value_name(int id, int value) {
 unsigned int dkr_control(int pad) {
     settings_init();
     return (pad >= 0 && pad < DKR_PAD_COUNT) ? sImage.controls[pad] : 0;
+}
+
+int dkr_control_moved(int pad) {
+    settings_init();
+    return pad >= 0 && pad < DKR_PAD_COUNT && sImage.controls[pad] != sPads[pad].inputs;
 }
 
 void dkr_control_set(int pad, unsigned int inputs) {
