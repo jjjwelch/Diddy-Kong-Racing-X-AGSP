@@ -388,7 +388,7 @@ typedef struct Comb {
     float32x4_t c0[2], c1[2], c2[2], c3[2];
     uint32_t key[5];
     uint32_t used;
-    uint8_t pass, black, nota, two, water, constant;    /* pass: the vertex colour as it is; black: nothing comes of a black texel; constant: S isn't used */
+    uint8_t pass, black, nota, two, water, constant, same;  /* same: a black texel gives the same colour as a white one; pass: the vertex colour as it is; black: nothing comes of a black texel; constant: S isn't used */
     int16_t alpha;                                      /* what alpha always is with a white texel, or -1 */
     uint32_t k, ofs, col;
 } Comb;
@@ -499,8 +499,14 @@ static const Comb *comb_of(void)
         {
             float a0[4], a1[4];
 
-            c->black = 1;
+            c->black = c->same = 1;
             for (i = 0; i < 3; i++) if (fabsf(c0[i]) > 1e-4f || fabsf(c1[i]) > 1e-4f || fabsf(c2[i]) > 1e-4f || fabsf(c3[i]) > 1e-4f) { c->black = 0; c->constant = 0; }
+            {
+                const float32x4_t d = vmaxq_f32(vmaxq_f32(vabdq_f32(c->c0[0], c->c0[1]), vabdq_f32(c->c1[0], c->c1[1])),
+                                                vmaxq_f32(vabdq_f32(c->c2[0], c->c2[1]), vabdq_f32(c->c3[0], c->c3[1])));
+
+                for (i = 0; i < 3; i++) if (((const float *)&d)[i] > 1e-4f) c->same = 0;
+            }
             vst1q_f32(a0, c->c0[0]);
             vst1q_f32(a1, c->c1[0]);
             c->nota = fabsf(a0[3] - c0[3]) < 1e-4f && fabsf(a1[3] - c1[3]) < 1e-4f;
@@ -642,6 +648,9 @@ static struct {
     const Tex *tex;                     /* TEXEL0, or none */
     int mode;                           /* where on the screen (GFX_WIDE_*) */
     int fog;                            /* 0 none, 1 by depth, 2 the vertices' alpha */
+    int bake;                           /* the fog's colour is mixed into the vertices', not into every pixel */
+    uint32_t fogCol;
+    unsigned needs;                     /* the GPU_FOGGED... that make a difference to how it is drawn */
     int far, flat, decal;               /* the backdrop's depth; no depth; a little nearer */
     uint32_t ofs;
     int ofsUsed;
@@ -657,16 +666,14 @@ static GpuMat *mat_use(const GpuMat *want, uint16_t *mi)
     const uint32_t *p = (const uint32_t *)want;
     GpuMat *m;
 
-    for (k = 0; k < GPU_MAT_KEY / 4; k++) h = (h ^ p[k]) * 16777619u;
+    for (k = 0; k < sizeof(*want) / 4; k++) h = (h ^ p[k]) * 16777619u;
     for (h = (h ^ h >> 15) & (MAT_HASH - 1); sMatPic[h] == sPic; h = (h + 1) & (MAT_HASH - 1))
-        if (memcmp(&sF->mat[sMatOf[h]], want, GPU_MAT_KEY) == 0) { *mi = sMatOf[h]; return &sF->mat[*mi]; }
+        if (memcmp(&sF->mat[sMatOf[h]], want, sizeof(*want)) == 0) { *mi = sMatOf[h]; return &sF->mat[*mi]; }
     if (sF->nmat >= MAT_HASH * 3 / 4) { gGfxDropped++; return NULL; }
     sMatPic[h] = sPic;
     sMatOf[h] = *mi = (uint16_t)sF->nmat++;
     m = &sF->mat[*mi];
     *m = *want;
-    m->colAnd = 0xFFFFFFFFu;
-    m->ofsOr = 0;
     return m;
 }
 
@@ -771,7 +778,17 @@ static void material(int textured, int mode, int flat)
         }
         sM.iu = t0->iu;
         sM.iv = t0->iv;
+        if (w.env == GPU_ENV_LERP && c->same)
+        {
+            /* the smoke, the glows: the texture is a shape only */
+            w.env = GPU_ENV_MUL;
+            if (w.nota) { w.textured = w.nota = w.filter = w.wu = w.wv = 0; w.tex = 0; }
+            else w.texa = 1;
+        }
     }
+    sM.fogCol = w.fogCol;
+    sM.bake = w.fog && (w.texa || !w.textured);
+    if (sM.bake) { w.fog = 0; w.fogCol = 0; }
     if (w.nota || !w.textured) { if (ref && c->alpha >= ref) ref = 0; }
     w.ref = (uint8_t)ref;
     w.list = blend ? GPU_BLENDED : ref ? GPU_CUTOUT : GPU_OPAQUE;
@@ -779,15 +796,27 @@ static void material(int textured, int mode, int flat)
     sM.far = w.place == GPU_BACK;
     sM.flat = !w.test && !w.write;
     sM.decal = w.decal;
+    sM.needs = (w.fog ? GPU_FOGGED : 0) | (w.textured && w.env == GPU_ENV_MUL && !w.texa ? GPU_TINTED : 0) | (w.list != GPU_OPAQUE ? GPU_FAINT : 0) |
+               (w.env == GPU_ENV_WATER ? GPU_OFFSET : 0);
     sM.m = mat_use(&w, &sM.mi);
 }
 
-/* the run of triangles that more can be added to */
-static GpuRun *run_get(void)
+/* what a vertex needs of the shader (GPU_FOGGED...) */
+static inline unsigned needs_of(uint32_t col, uint32_t ofs)
+{
+    return ((ofs >> 24 ? GPU_FOGGED : 0) | ((col & 0xFFFFFF) != 0xFFFFFF ? GPU_TINTED : 0) | (col >> 24 != 255 ? GPU_FAINT : 0) | (ofs & 0xFFFFFF ? GPU_OFFSET : 0)) & sM.needs;
+}
+
+/* the run of triangles that more can be added to. Where the order is free, triangles that need less are kept from those that need more. */
+static GpuRun *run_get(unsigned needs)
 {
     GpuRun *r = sF->nrun ? &sF->run[sF->nrun - 1] : NULL;
 
-    if (r && r->mat == sM.mi && r->phase == sPh.n && r->place == sM.m->place) return r;
+    if (r && r->mat == sM.mi && r->phase == sPh.n && r->place == sM.m->place)
+    {
+        if (r->place != GPU_LOOSE) r->needs |= needs;
+        if (r->needs == needs || r->place != GPU_LOOSE) return r;
+    }
     if (sF->nrun >= GPU_MAX_RUNS) { gGfxDropped++; return NULL; }
     r = &sF->run[sF->nrun++];
     r->first = sF->ni;
@@ -795,6 +824,7 @@ static GpuRun *run_get(void)
     r->mat = sM.mi;
     r->place = sM.m->place;
     r->phase = (uint8_t)sPh.n;
+    r->needs = (uint8_t)needs;
     r->z = 2.0f;
     return r;
 }
@@ -875,9 +905,21 @@ static inline unsigned vertex_put(float32x4_t c, float u, float v, uint32_t col,
     o->ofs = ofs;
     if (LIKELY(n < GPU_MAX_VERTS - 1)) sF->nv = n + 1;
     else gGfxDropped++;
-    sM.m->colAnd &= col;
-    sM.m->ofsOr |= ofs;
     return n;
+}
+
+/* so much of the fog's colour (0..255) on a vertex */
+static inline void fogged(uint32_t *col, uint32_t *ofs, uint32_t f)
+{
+    if (!sM.bake) { *ofs |= f << 24; return; }
+    if (f)
+    {
+        const uint32_t c = *col, g = sM.fogCol, i = 255 - f;
+        uint32_t k, o = c & 0xFF000000u;
+
+        for (k = 0; k < 24; k += 8) o |= ((c >> k & 255) * i + (g >> k & 255) * f + 127) / 255 << k;
+        *col = o;
+    }
 }
 
 /* a vertex colour through the combiner */
@@ -913,7 +955,8 @@ static void triangle_cut(const Cut *t)
 {
     Cut p[2][8];
     int n = 3, at = 0, plane, i;
-    unsigned id[8];
+    unsigned id[8], needs = 0;
+    uint32_t col[8], ofs[8];
     GpuRun *r;
 
     gGfxCut++;
@@ -948,15 +991,17 @@ static void triangle_cut(const Cut *t)
         n = m;
         at ^= 1;
     }
-    if (sF->ni + 3 * 8 > GPU_MAX_IDX || sF->nv + 8 > GPU_MAX_VERTS || (r = run_get()) == NULL) { gGfxDropped++; return; }
     for (i = 0; i < n; i++)
     {
         const Cut *x = &p[at][i];
-        uint32_t ofs = to_bytes(vmulq_n_f32(x->ofs, 1.0f / 255.0f));
 
-        if (sM.fog) ofs = (ofs & 0xFFFFFFu) | fog_of(x->c, x->raw) << 24;
-        id[i] = vertex_put(x->c, x->u, x->v, to_bytes(vmulq_n_f32(x->col, 1.0f / 255.0f)), ofs);
+        col[i] = to_bytes(vmulq_n_f32(x->col, 1.0f / 255.0f));
+        ofs[i] = to_bytes(vmulq_n_f32(x->ofs, 1.0f / 255.0f)) & 0xFFFFFFu;
+        if (sM.fog) fogged(&col[i], &ofs[i], fog_of(x->c, x->raw));
+        needs |= needs_of(col[i], ofs[i]);
     }
+    if (sF->ni + 3 * 8 > GPU_MAX_IDX || sF->nv + 8 > GPU_MAX_VERTS || (r = run_get(needs)) == NULL) { gGfxDropped++; return; }
+    for (i = 0; i < n; i++) id[i] = vertex_put(p[at][i].c, p[at][i].u, p[at][i].v, col[i], ofs[i]);
     for (i = 2; i < n; i++)
     {
         uint16_t *o = &sF->idx[sF->ni];
@@ -973,10 +1018,11 @@ static void triangles(uint32_t w0, uint32_t w1)
     static uint32_t batch, done[VERTS], shaded[VERTS];
     static uint32_t key[VERTS], col[VERTS], ofs[VERTS];
     static uint16_t id[VERTS];
+    static uint8_t need[VERTS];
     const Triangle *t = (const Triangle *)w1;
     const unsigned par = w0 >> 16 & 255;
     const int n = (int)(par >> 4) + 1, textured = par & 1;
-    int i, k, mode;
+    int i, k, mode, clear;
     float iu = 0.0f, iv = 0.0f, side;
     GpuRun *r = NULL;
 
@@ -999,6 +1045,7 @@ static void triangles(uint32_t w0, uint32_t w1)
     if (sM.tex) { iu = sM.iu; iv = sM.iv; }
     side = sVpSx * sVpSy < 0.0f ? -1.0f : 1.0f;
     if (sGeo & G_CULL_FRONT) side = -side;              /* the mirrored tracks: every triangle is turned over */
+    clear = sM.m->list == GPU_BLENDED && !sM.m->write;
     batch++;
     gGfxTris += n;
     for (i = 0; i < n; i++, t++)
@@ -1021,7 +1068,8 @@ static void triangles(uint32_t w0, uint32_t w1)
             {
                 shaded[v[k]] = batch;
                 shade(sCol[v[k]], &col[v[k]], &ofs[v[k]]);
-                if (sM.fog && !(sOut[v[k]] & BEHIND)) ofs[v[k]] |= fog_of(sClip[v[k]], sCol[v[k]]) << 24;
+                if (sM.fog && !(sOut[v[k]] & BEHIND)) fogged(&col[v[k]], &ofs[v[k]], fog_of(sClip[v[k]], sCol[v[k]]));
+                need[v[k]] = (uint8_t)needs_of(col[v[k]], ofs[v[k]]);
             }
         if (UNLIKELY(any & BEHIND))
         {
@@ -1040,7 +1088,12 @@ static void triangles(uint32_t w0, uint32_t w1)
             r = NULL;
             continue;
         }
-        if (r == NULL && (r = run_get()) == NULL) return;
+        if (clear && !(col[a] >> 24 | col[b] >> 24 | col[c] >> 24)) { gGfxOff++; continue; }    /* nothing of it is seen */
+        {
+            const unsigned needs = need[a] | need[b] | need[c];
+
+            if ((r == NULL || (r->needs | needs) != r->needs || (r->place == GPU_LOOSE && r->needs != needs)) && (r = run_get(needs)) == NULL) return;
+        }
         if (UNLIKELY(sF->ni + 3 > GPU_MAX_IDX)) { gGfxDropped++; return; }
         o = &sF->idx[sF->ni];
         for (k = 0; k < 3; k++)
@@ -1114,7 +1167,7 @@ static void quad(float x0, float y0, float x1, float y1, float u0, float v0, flo
     if (!textured && (sModeH & (3 << G_MDSFT_CYCLETYPE)) == G_CYC_FILL) { col = sFillCol | 0xFF000000u; ofs = 0; }
     else shade(0xFFFFFFFFu, &col, &ofs);
     if (sM.m->list == GPU_BLENDED && col >> 24 == 0) return;                                /* nothing of it is seen */
-    if (sF->ni + 6 > GPU_MAX_IDX || sF->nv + 4 > GPU_MAX_VERTS || (r = run_get()) == NULL) { gGfxDropped++; return; }
+    if (sF->ni + 6 > GPU_MAX_IDX || sF->nv + 4 > GPU_MAX_VERTS || (r = run_get(needs_of(col, ofs))) == NULL) { gGfxDropped++; return; }
     pixel_place(&p, mode, dx);
     {
         const float mul[4] = { p.ax, p.ay, 1.0f, 1.0f }, add[4] = { p.bx, p.by, 0.0f, 0.0f };
@@ -1420,7 +1473,7 @@ void gfx_draw_tris(const GfxTriVert *v, int n)
     sM.decal = 0;
     sM.m = mat_use(&w, &sM.mi);
     sDirty = 1;
-    if (sM.m == NULL || sF->nv + n > GPU_MAX_VERTS || sF->ni + n > GPU_MAX_IDX || (r = run_get()) == NULL) return;
+    if (sM.m == NULL || sF->nv + n > GPU_MAX_VERTS || sF->ni + n > GPU_MAX_IDX || (r = run_get(GPU_TINTED | GPU_FAINT)) == NULL) return;
     pixel_place(&p, GFX_WIDE_OFF, 0.0f);
     {
         const float mul[4] = { p.ax, p.ay, 1.0f, 1.0f }, add[4] = { p.bx, p.by, 0.0f, 0.0f };

@@ -722,8 +722,15 @@ void arm_frame_done(void)
     {
         const uint64_t took = t0 - last;
 
+        static int gaps;
+        static unsigned slow;
+
         if (took > longest) longest = took;
         last = t0;
+        if (took > 70) slow = 15;       /* (after a level's load a gap is no surprise) */
+        else if (slow) slow--;
+        if (gArmGaps != gaps && gArmGaps && !slow) arm_audio_short();
+        gaps = gArmGaps;
         dkr_audio_go();
         /* the game's sound, a little ahead of what plays, and further where a picture takes long: the next piece is a picture away */
         dkr_audio_fill(arm_audio_ahead() + (int)(took > 100 ? 100 : took) * DKR_AUDIO_RATE / 1000);
@@ -742,8 +749,13 @@ void arm_frame_done(void)
         arm_log("video: %.1f pictures/s; each: drawing %.1f ms, showing %.1f, the game waited %.1f, sound %.1f; longest %u ms, %u late; %u triangles (%u turned away, %u off the screen, %u cut)%s\n",
                 frames * 1000.0 / (double)(t0 - report), d, s, w, (double)game / frames, (unsigned)longest, gArmLate - late, gGfxTris / frames, gGfxAway / frames, gGfxOff / frames, gGfxCut / frames,
                 gGfxDropped ? " DROPPED" : "");
-        if (gArmGaps) arm_log("audio: ran short %d times\n", gArmGaps);
-        gArmGaps = 0;
+        {
+            char a[128];
+
+            arm_audio_report(a, sizeof(a));
+            if (gArmGaps) arm_log("audio: ran short %d times; %s\n", gArmGaps, a);
+        }
+        __sync_fetch_and_and(&gArmGaps, 0);
         gGfxTris = gGfxAway = gGfxOff = gGfxCut = gGfxDropped = 0;
         late = gArmLate;
         frames = 0;

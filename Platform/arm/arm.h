@@ -19,6 +19,8 @@ void arm_pads_init(void);                               /* arm_pads.c */
 void arm_pads_frame(void);                              /* once a picture: the rumble */
 int arm_audio_init(void);                               /* arm_audio.c */
 int arm_audio_ahead(void);                              /* frames of sound to keep made */
+void arm_audio_report(char *out, int n);
+void arm_audio_short(void);                             /* it ran out for no reason of the game's */
 void arm_save_frame(void);                              /* arm_save.c: once a picture: what the game has finished writing */
 void arm_save_flush(void);
 void gfx_init(void);                                    /* gfx_arm.c */

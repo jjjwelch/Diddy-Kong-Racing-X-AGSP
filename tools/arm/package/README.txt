@@ -17,7 +17,7 @@ Saves are in the save folder.
 dkr.ini:
 renderheight=720   lines the picture is drawn with: 720 is the sharpest, 480 is easier on the console
 renderwidth=0      how wide it is drawn, 0 = as the picture's shape asks for
-audioahead=60      sound made ahead, in milliseconds; raise it if the sound crackles
+audioahead=90      sound made ahead, in milliseconds (the game raises it by itself when the sound runs out)
 audiolatency=60    the sound chip's own buffer, in milliseconds
 renderthread=1     draw on the second processor core; 0 = everything on one
 novsync=0          1 = don't wait for the television (the picture can tear)

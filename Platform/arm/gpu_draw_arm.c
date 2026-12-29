@@ -102,6 +102,9 @@ static void uploads(GpuFrame *f)
 #define P_WHITE 128u            /* the vertices' colour is white */
 #define P_SOLID 256u            /* the vertices' alpha is 1 */
 #define P_FOG   512u            /* the fog's colour is mixed in, by the offset's alpha */
+#define P_TEXA  1024u           /* only the texel's alpha is used, the colour is the vertices' */
+#define P_PLAIN 2048u           /* the water's two textures as they are (not times k) */
+#define P_NOOFS 4096u           /* and nothing added to them */
 typedef struct Prog { struct Prog *next; uint32_t key; GLuint id; GLint uFog, uK, uUv2, uRef; uint32_t fog, k; float ref; } Prog;
 static Prog *sProgs, *sCur;
 static int sMediump;
@@ -152,7 +155,9 @@ static uint32_t simplest(uint32_t k)
 
     if (!(k & P_TEX)) return (k & P_SOLID) ? k & (P_FOG | P_ALPHA | P_SOLID) : k & (P_FOG | P_ALPHA | P_TEST | P_CLEAR);
     if (!(k & (P_ALPHA | P_TEST | P_CLEAR))) k = (k & ~P_SOLID) | P_NOTA;               /* alpha isn't used at all */
-    if (env != GPU_ENV_MUL) k &= ~P_WHITE;
+    if (env != GPU_ENV_MUL || (k & P_TEXA)) k &= ~P_WHITE;
+    if (env != GPU_ENV_WATER) k &= ~(P_PLAIN | P_NOOFS);
+    if ((k & P_FOG) || !(k & P_PLAIN)) k &= ~P_NOOFS;
     if ((k & P_NOTA) && (k & P_SOLID)) k &= ~(P_TEST | P_CLEAR);
     return k;
 }
@@ -172,11 +177,12 @@ static Prog *program(uint32_t key)
     if (!tex) { c = "vCol.rgb"; a = solid ? "1.0" : "vCol.a"; }
     else
     {
-        c = env == GPU_ENV_LERP ? "mix(vOfs.rgb, vCol.rgb, t.rgb)" : env == GPU_ENV_WATER ? "mix(t.rgb, t2.rgb, vCol.rgb) * uK.rgb + vOfs.rgb" : white ? "t.rgb" : "vCol.rgb * t.rgb";
+        c = env == GPU_ENV_LERP ? "mix(vOfs.rgb, vCol.rgb, t.rgb)" : env == GPU_ENV_WATER ? (key & P_NOOFS ? "mix(t.rgb, t2.rgb, vCol.rgb)" : key & P_PLAIN ? "mix(t.rgb, t2.rgb, vCol.rgb) + vOfs.rgb" : "mix(t.rgb, t2.rgb, vCol.rgb) * uK.rgb + vOfs.rgb") :
+            key & P_TEXA ? "vCol.rgb" : white ? "t.rgb" : "vCol.rgb * t.rgb";
         a = key & P_NOTA ? (solid ? "1.0" : "vCol.a") : solid ? "t.a" : "vCol.a * t.a";
     }
     needCol = strstr(c, "vCol") != NULL || (alpha && strstr(a, "vCol") != NULL);
-    ofs = (key & P_FOG) || (tex && (env == GPU_ENV_LERP || env == GPU_ENV_WATER));
+    ofs = (key & P_FOG) || (tex && (env == GPU_ENV_LERP || (env == GPU_ENV_WATER && !(key & P_NOOFS))));
     n = snprintf(vs, sizeof(vs), "attribute vec4 aPos;\n");
     if (tex) n += snprintf(vs + n, sizeof(vs) - n, "attribute highp vec2 aUV;\nvarying %s vec2 vUV;\n", hp);
     if (two) n += snprintf(vs + n, sizeof(vs) - n, "varying %s vec2 vUV2;\nuniform highp vec2 uUv2;\n", hp);
@@ -302,7 +308,7 @@ static void set_state(const GpuMat *m, int blend)
     }
 }
 
-static void draw(const GpuMat *m, uint32_t first, uint32_t count)
+static void draw(const GpuMat *m, unsigned needs, uint32_t first, uint32_t count)
 {
     uint32_t k = P_ALPHA;
     int blend = m->list == GPU_BLENDED;
@@ -310,10 +316,13 @@ static void draw(const GpuMat *m, uint32_t first, uint32_t count)
 
     if (m->textured) k |= P_TEX | (uint32_t)m->env << P_ENV;
     if (m->nota) k |= P_NOTA;
-    if (m->fog && m->ofsOr >> 24) k |= P_FOG;
+    if (m->fog && (needs & GPU_FOGGED)) k |= P_FOG;
+    if (m->texa) k |= P_TEXA;
+    if (m->k == 0xFFFFFF) k |= P_PLAIN;
+    if (!(needs & GPU_OFFSET)) k |= P_NOOFS;
     if (m->ref) k |= P_TEST;
-    if ((m->colAnd & 0xFFFFFF) == 0xFFFFFF) k |= P_WHITE;
-    if (m->colAnd >> 24 == 255) k |= P_SOLID;
+    if (!(needs & GPU_TINTED)) k |= P_WHITE;
+    if (!(needs & GPU_FAINT)) k |= P_SOLID;
     /* blended with an alpha that is 1 everywhere: just drawn */
     if (blend && (k & P_SOLID) && (!m->textured || m->nota)) blend = 0;
     if (!blend) k &= ~P_ALPHA;
@@ -356,7 +365,7 @@ static void draw(const GpuMat *m, uint32_t first, uint32_t count)
 }
 
 /* ------------------------------------------------------------------------------------------------ a picture */
-typedef struct Group { uint16_t mat; uint8_t place, phase, list; float z; uint32_t count, first, no; } Group;
+typedef struct Group { uint16_t mat; uint8_t place, phase, list, needs; float z; uint32_t count, first, no; } Group;
 static Group *sGroup;
 static uint32_t *sOf;           /* the group a run is in */
 static uint16_t *sIdx;
@@ -375,7 +384,7 @@ static int group_cmp(const void *pa, const void *pb)
 
 static void draw_frame(GpuFrame *f)
 {
-    static uint16_t last[GPU_MAX_MATS];
+    static uint16_t last[GPU_MAX_MATS][16];
     uint32_t i, ng = 0, ni = 0;
     GLuint fbo = 0;
     int direct;
@@ -391,21 +400,23 @@ static void draw_frame(GpuFrame *f)
     }
 
     /* the runs of a material together, where the order doesn't matter; the others only when they follow each other */
-    memset(last, 0xFF, f->nmat * 2);
+    memset(last, 0xFF, f->nmat * sizeof(last[0]));
     for (i = 0; i < f->nrun; i++)
     {
         const GpuRun *r = &f->run[i];
-        uint32_t g = last[r->mat];
+        uint16_t *const had = &last[r->mat][r->place == GPU_LOOSE ? r->needs & 15 : 0];
+        uint32_t g = *had;
 
         if (g == 0xFFFF || sGroup[g].phase != r->phase || sGroup[g].place != r->place || (r->place != GPU_LOOSE && g != ng - 1))
         {
             g = ng++;
-            last[r->mat] = (uint16_t)g;
+            *had = (uint16_t)g;
             sGroup[g].mat = r->mat; sGroup[g].place = r->place; sGroup[g].phase = r->phase; sGroup[g].list = f->mat[r->mat].list; sGroup[g].z = r->z;
-            sGroup[g].count = 0; sGroup[g].no = g;
+            sGroup[g].count = 0; sGroup[g].no = g; sGroup[g].needs = 0;
         }
         else if (r->z < sGroup[g].z) sGroup[g].z = r->z;
         sGroup[g].count += r->count;
+        sGroup[g].needs |= r->needs;
         sOf[i] = g;
     }
     if (ng > 1) qsort(sGroup, ng, sizeof(Group), group_cmp);
@@ -443,7 +454,7 @@ static void draw_frame(GpuFrame *f)
         glEnableVertexAttribArray(1);
         glEnableVertexAttribArray(2);
         glEnableVertexAttribArray(3);
-        for (i = 0; i < ng; i++) if (sGroup[i].count) draw(&f->mat[sGroup[i].mat], sGroup[i].first, sGroup[i].count);
+        for (i = 0; i < ng; i++) if (sGroup[i].count) draw(&f->mat[sGroup[i].mat], sGroup[i].needs, sGroup[i].first, sGroup[i].count);
     }
     if (sDiscard && fbo)                /* the depth isn't needed again: it needn't be written to memory */
     {

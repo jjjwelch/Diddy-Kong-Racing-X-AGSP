@@ -32,21 +32,25 @@ typedef struct GpuMat {
     uint8_t test, write, decal;         /* depth: nearer or equal only; written; a little nearer than it is */
     uint8_t textured, env, nota;        /* nota: the texel's alpha isn't used */
     uint8_t fog, filter, wu, wv;        /* filter 1 linear; wrap 0 repeat, 1 mirror, 2 clamp */
-    uint8_t ref, wu2, wv2, pad;         /* below this alpha: not drawn */
+    uint8_t ref, wu2, wv2;              /* below this alpha: not drawn */
+    uint8_t texa;                       /* only the texel's alpha is used: the colour is col */
     int32_t tex, tex2;                  /* textures' numbers */
     float su2, sv2;                     /* the second one's coordinates, of the first's */
     uint32_t fogCol, k;                 /* r g b */
     int16_t sc[4];                      /* the part of the screen that is drawn to: x, y (from the top), w, h */
-    uint32_t colAnd, ofsOr;             /* of every vertex drawn with it in this picture (not compared) */
 } GpuMat;
-#define GPU_MAT_KEY offsetof(GpuMat, colAnd)
 
-typedef struct GpuRun { uint32_t first, count; uint16_t mat; uint8_t place, phase; float z; } GpuRun;
+/* what the vertices of a run need, or a pixel costs less: a colour, an offset and the fog are each fetched for every pixel */
+#define GPU_FOGGED 1                    /* some of the fog's colour */
+#define GPU_TINTED 2                    /* a colour that isn't white */
+#define GPU_FAINT  4                    /* an alpha that isn't 1 */
+#define GPU_OFFSET 8                    /* a colour for a black texel */
+typedef struct GpuRun { uint32_t first, count; uint16_t mat; uint8_t place, phase, needs; float z; } GpuRun;
 typedef struct GpuUpload { int32_t tex; uint16_t w, h; uint32_t format, type; void *data; } GpuUpload;        /* no data: away with it */
 
 #define GPU_MAX_VERTS 40000
 #define GPU_MAX_IDX   (3 * 40000)
-#define GPU_MAX_RUNS  8192
+#define GPU_MAX_RUNS  16384
 #define GPU_MAX_MATS  4096
 #define GPU_MAX_TEX   4096
 
